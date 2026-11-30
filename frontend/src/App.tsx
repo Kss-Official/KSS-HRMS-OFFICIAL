@@ -161,7 +161,7 @@ const MainLayout: React.FC = () => {
       const allowedAdminTabs = [
         'dashboard', 'leave_approvals', 'employees', 'attendance', 'reports', 'documents',
         'settings', 'audit_logs', 'feedback_hub', 'company_rules', 'notifications',
-        'my_profile', 'my_id_card'
+        'my_profile', 'my_id_card', 'hr_payroll'
       ];
       if (tab.startsWith('emp_') || !allowedAdminTabs.includes(tab)) {
         return 'dashboard';
