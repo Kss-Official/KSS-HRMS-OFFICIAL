@@ -72,14 +72,9 @@ def validate_photo_url(url: Optional[str]) -> None:
         raise HTTPException(status_code=422, detail="Invalid profile photo URL")
 
 
-# Employee list cache (unredacted DTOs, per query). Bounded; redaction happens per request.
-_EMPLOYEES_CACHE: Dict[str, Tuple[float, List[EmployeeOut]]] = {}
-_EMPLOYEES_CACHE_TTL = 60.0
-_EMPLOYEES_CACHE_MAX_KEYS = 64
-
-
 def invalidate_employees_cache():
-    _EMPLOYEES_CACHE.clear()
+    """No-op kept for backwards compatibility; employees are always read live from PostgreSQL."""
+    return None
 
 
 def _fallback_manager(emp: Employee) -> str:
@@ -142,12 +137,6 @@ async def list_employees(
     db: AsyncSession = Depends(get_db),
     current_user: Employee = Depends(get_current_user),
 ):
-    cache_key = f"{department}:{role}:{is_active}:{search}:{skip}:{limit}"
-    now_ts = time.time()
-    cached = _EMPLOYEES_CACHE.get(cache_key)
-    if cached and cached[0] > now_ts:
-        return [view_for(o, current_user) for o in cached[1]]
-
     stmt = select(Employee)
     if department:
         stmt = stmt.where(Employee.department == department)
@@ -175,9 +164,6 @@ async def list_employees(
         setattr(e, 'reporting_manager', manager_map.get(e.reporting_manager_id) or _fallback_manager(e))
 
     out = [EmployeeOut.model_validate(e) for e in employees]
-    if len(_EMPLOYEES_CACHE) >= _EMPLOYEES_CACHE_MAX_KEYS:
-        _EMPLOYEES_CACHE.clear()
-    _EMPLOYEES_CACHE[cache_key] = (now_ts + _EMPLOYEES_CACHE_TTL, out)
     return [view_for(o, current_user) for o in out]
 
 

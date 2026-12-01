@@ -38,22 +38,15 @@ def _validate_settings_update(d: dict) -> None:
         if k in d and d[k] is None:
             raise HTTPException(status_code=422, detail=f"{k} cannot be null")
 
-_SETTINGS_CACHE: Optional[Tuple[float, CompanySettingsOut]] = None
-
 def invalidate_settings_cache():
-    global _SETTINGS_CACHE
-    _SETTINGS_CACHE = None
+    """No-op kept for backwards compatibility; settings are always read live from PostgreSQL."""
+    return None
 
 @router.get("/", response_model=CompanySettingsOut)
 async def get_settings(
     db: AsyncSession = Depends(get_db),
     current_user: Employee = Depends(get_current_user)
 ):
-    global _SETTINGS_CACHE
-    now = time.time()
-    if _SETTINGS_CACHE and _SETTINGS_CACHE[0] > now:
-        return _SETTINGS_CACHE[1]
-
     result = await db.execute(select(CompanySettings).where(CompanySettings.id == 1))
     settings_obj = result.scalar_one_or_none()
     if not settings_obj:
@@ -72,9 +65,7 @@ async def get_settings(
         await db.commit()
         await db.refresh(settings_obj)
     
-    out = CompanySettingsOut.model_validate(settings_obj)
-    _SETTINGS_CACHE = (now + 60.0, out)
-    return out
+    return CompanySettingsOut.model_validate(settings_obj)
 
 @router.put("/", response_model=CompanySettingsOut)
 async def update_settings(

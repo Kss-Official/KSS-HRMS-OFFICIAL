@@ -68,92 +68,36 @@ export function removeAuthToken(): void {
   try { clearApiCache(); } catch {}
 }
 
-// High-speed multi-tier cache and in-flight deduplication for instantaneous (0ms) data loading
-const apiCache = new Map<string, { data: any; expiresAt: number }>();
+// In-flight request deduplication (prevents duplicate concurrent GETs while never serving stale data)
 const inFlightRequests = new Map<string, Promise<any>>();
-const CACHE_TTL_MS = 180 * 1000; // 3 minutes TTL for ultra-fast instant page refresh
 
-const getSessionCachedData = (key: string): any | null => {
-  if (typeof window === 'undefined') return null;
-  try {
-    const raw = sessionStorage.getItem(`kss_api_cache_${key}`) || localStorage.getItem(`kss_api_cache_${key}`);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      if (parsed && typeof parsed.expiresAt === 'number' && parsed.expiresAt > Date.now()) {
-        if (Array.isArray(parsed.data) && parsed.data.length === 0) return null;
-        return parsed.data;
-      }
-    }
-  } catch {}
-  return null;
-};
-
-const setSessionCachedData = (key: string, data: any, ttlMs: number) => {
+const clearPersistedApiCache = (endpointPrefix?: string): void => {
   if (typeof window === 'undefined') return;
   try {
-    const payload = JSON.stringify({
-      data,
-      expiresAt: Date.now() + ttlMs
-    });
-    sessionStorage.setItem(`kss_api_cache_${key}`, payload);
-    localStorage.setItem(`kss_api_cache_${key}`, payload);
+    for (const store of [sessionStorage, localStorage]) {
+      const keysToRemove: string[] = [];
+      for (let i = 0; i < store.length; i++) {
+        const k = store.key(i);
+        if (k && k.startsWith('kss_api_cache_') && (!endpointPrefix || k.includes(endpointPrefix))) {
+          keysToRemove.push(k);
+        }
+      }
+      keysToRemove.forEach(k => store.removeItem(k));
+    }
   } catch {}
 };
 
 export function clearApiCache(endpointPrefix?: string): void {
   if (!endpointPrefix) {
-    apiCache.clear();
     inFlightRequests.clear();
-    if (typeof window !== 'undefined') {
-      try {
-        const removeSessionKeys: string[] = [];
-        for (let i = 0; i < sessionStorage.length; i++) {
-          const k = sessionStorage.key(i);
-          if (k && k.startsWith('kss_api_cache_')) removeSessionKeys.push(k);
-        }
-        removeSessionKeys.forEach(k => sessionStorage.removeItem(k));
-
-        const removeLocalKeys: string[] = [];
-        for (let i = 0; i < localStorage.length; i++) {
-          const k = localStorage.key(i);
-          if (k && k.startsWith('kss_api_cache_')) removeLocalKeys.push(k);
-        }
-        removeLocalKeys.forEach(k => localStorage.removeItem(k));
-      } catch {}
-    }
   } else {
-    for (const key of apiCache.keys()) {
-      if (key.includes(endpointPrefix)) {
-        apiCache.delete(key);
-      }
-    }
     for (const key of inFlightRequests.keys()) {
       if (key.includes(endpointPrefix)) {
         inFlightRequests.delete(key);
       }
     }
-    if (typeof window !== 'undefined') {
-      try {
-        const removeSessionKeys: string[] = [];
-        for (let i = 0; i < sessionStorage.length; i++) {
-          const k = sessionStorage.key(i);
-          if (k && k.startsWith('kss_api_cache_') && k.includes(endpointPrefix)) {
-            removeSessionKeys.push(k);
-          }
-        }
-        removeSessionKeys.forEach(k => sessionStorage.removeItem(k));
-
-        const removeLocalKeys: string[] = [];
-        for (let i = 0; i < localStorage.length; i++) {
-          const k = localStorage.key(i);
-          if (k && k.startsWith('kss_api_cache_') && k.includes(endpointPrefix)) {
-            removeLocalKeys.push(k);
-          }
-        }
-        removeLocalKeys.forEach(k => localStorage.removeItem(k));
-      } catch {}
-    }
   }
+  clearPersistedApiCache(endpointPrefix);
 }
 
 // Cached API responses (employees, attendance, leaves...) are keyed by URL only. If a different user logs in
@@ -305,7 +249,7 @@ export async function apiRequest<T>(
   const baseUrl = getBaseUrl();
   const url = `${baseUrl}${cleanEndpoint}`;
 
-  // 1. Surgical cache invalidation on mutations (never wipe unaffected caches)
+  // Purge any legacy client response cache entries and deduplicate concurrent GETs
   if (method !== 'GET') {
     if (cleanEndpoint.startsWith('/attendance')) {
       clearApiCache('/attendance');
@@ -318,28 +262,8 @@ export async function apiRequest<T>(
     } else {
       clearApiCache();
     }
-  } else if (!forceFresh) {
-    // 2. Return in-memory cached response if still fresh (< 180s)
-    const cached = apiCache.get(url);
-    if (cached && Date.now() < cached.expiresAt) {
-      return cached.data as T;
-    }
-    // 3. Return tab session / local cache on page refresh (0ms instantaneous boot)
-    const sessionCached = getSessionCachedData(url);
-    if (sessionCached) {
-      apiCache.set(url, { data: sessionCached, expiresAt: Date.now() + CACHE_TTL_MS });
-      // Background stale-while-revalidate update
-      setTimeout(() => {
-        if (!inFlightRequests.has(url)) {
-          apiRequest<T>(endpoint, {
-            ...options,
-            headers: { ...(options.headers || {}), 'X-Bypass-Cache': 'true' }
-          }).catch(() => {});
-        }
-      }, 100);
-      return sessionCached as T;
-    }
-    // 4. In-flight request deduplication: return the active pending promise
+  } else {
+    // In-flight request deduplication: collapse simultaneous identical GETs without serving stale data
     if (inFlightRequests.has(url)) {
       return inFlightRequests.get(url) as Promise<T>;
     }
@@ -349,6 +273,7 @@ export async function apiRequest<T>(
     try {
       let response = await fetch(url, {
         ...options,
+        cache: 'no-store',
         headers,
       });
 
@@ -364,6 +289,7 @@ export async function apiRequest<T>(
           headers['Authorization'] = `Bearer ${freshToken}`;
           response = await fetch(url, {
             ...options,
+            cache: 'no-store',
             headers,
           });
         }
@@ -391,10 +317,6 @@ export async function apiRequest<T>(
       if (response.status === 204) return {} as T;
 
       const data = await response.json();
-      if (method === 'GET') {
-        apiCache.set(url, { data, expiresAt: Date.now() + CACHE_TTL_MS });
-        setSessionCachedData(url, data, CACHE_TTL_MS);
-      }
       return data as T;
     } finally {
       if (method === 'GET') {

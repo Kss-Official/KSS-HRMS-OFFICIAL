@@ -19,10 +19,6 @@ from app.api.v1.endpoints.attendance import company_now
 
 router = APIRouter()
 
-_LEAVES_CACHE: Dict[str, Tuple[float, List[LeaveRequestOut]]] = {}
-_LEAVES_CACHE_TTL = 30.0
-_LEAVES_CACHE_MAX_KEYS = 128
-
 PAID_TYPES = (LeaveType.EARN_LEAVE, LeaveType.SICK_LEAVE, LeaveType.CASUAL_LEAVE)
 BALANCE_ATTR = {
     LeaveType.EARN_LEAVE: "earn_leave_balance",
@@ -34,7 +30,8 @@ MAX_REASON_LEN = 2000
 
 
 def invalidate_leaves_cache():
-    _LEAVES_CACHE.clear()
+    """No-op kept for backwards compatibility; leaves are always read live from PostgreSQL."""
+    return None
 
 
 async def _to_out(db: AsyncSession, leave: LeaveRequest) -> LeaveRequestOut:
@@ -156,11 +153,6 @@ async def list_leaves(
     PRIVILEGED_ROLES = (UserRole.SUPER_ADMIN, UserRole.HR_ADMIN, UserRole.PROJECT_MANAGER)
     is_privileged = bool(current_user and current_user.role in PRIVILEGED_ROLES)
     target_emp_id = employee_id if is_privileged else current_user.id
-    cache_key = f"{target_emp_id}:{status}:{limit}"
-    now_ts = time.time()
-    cached = _LEAVES_CACHE.get(cache_key)
-    if cached and cached[0] > now_ts:
-        return cached[1]
 
     stmt = (
         select(LeaveRequest, Employee.employee_code, Employee.full_name, Employee.department)
@@ -179,9 +171,6 @@ async def list_leaves(
         o.employee_code, o.employee_name, o.department = code, name, dept
         out_leaves.append(o)
 
-    if len(_LEAVES_CACHE) >= _LEAVES_CACHE_MAX_KEYS:
-        _LEAVES_CACHE.clear()
-    _LEAVES_CACHE[cache_key] = (now_ts + _LEAVES_CACHE_TTL, out_leaves)
     return out_leaves
 
 

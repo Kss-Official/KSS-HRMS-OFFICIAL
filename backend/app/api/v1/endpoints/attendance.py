@@ -28,10 +28,10 @@ from app.api.deps import get_current_user, get_optional_current_user
 
 router = APIRouter()
 
-# Records cache (per query, per process). Mutations clear it.
-_RECORDS_CACHE: Dict[str, Tuple[float, List[AttendanceRecordOut]]] = {}
-_RECORDS_CACHE_TTL = 30.0
-_RECORDS_CACHE_MAX_KEYS = 128
+
+def invalidate_records_cache() -> None:
+    """No-op kept for backwards compatibility; records are always read live from PostgreSQL."""
+    return None
 
 FACE_MATCH_THRESHOLD = 0.55           # Biometric verification threshold (Euclidean L2 <= 0.55, cosine sim >= 0.849)
 FACE_MAX_ACCEPTABLE_THRESHOLD = 0.58  # Maximum allowable threshold requested by clients
@@ -91,23 +91,13 @@ def company_now(tz_name: Optional[str] = None) -> datetime:
     return datetime.now(timezone.utc).astimezone(_company_tz(tz_name))
 
 
-_COMPANY_SETTINGS_CACHE: Optional[Tuple[float, CompanySettings]] = None
-
-
 def invalidate_company_settings_cache() -> None:
-    global _COMPANY_SETTINGS_CACHE
-    _COMPANY_SETTINGS_CACHE = None
+    """No-op kept for backwards compatibility; company settings are read live from PostgreSQL."""
+    return None
 
 
 async def _load_company_settings(db: AsyncSession) -> Optional[CompanySettings]:
-    global _COMPANY_SETTINGS_CACHE
-    now = time.time()
-    if _COMPANY_SETTINGS_CACHE and _COMPANY_SETTINGS_CACHE[0] > now:
-        return _COMPANY_SETTINGS_CACHE[1]
-    res = (await db.execute(select(CompanySettings).limit(1))).scalar_one_or_none()
-    if res:
-        _COMPANY_SETTINGS_CACHE = (now + 60.0, res)
-    return res
+    return (await db.execute(select(CompanySettings).limit(1))).scalar_one_or_none()
 
 
 def _is_inside_geofence(lat: Optional[float], lon: Optional[float], cfg: Optional[CompanySettings]) -> Tuple[bool, Optional[float], float]:
@@ -547,11 +537,6 @@ async def get_records(
     PRIVILEGED_ROLES = (UserRole.SUPER_ADMIN, UserRole.HR_ADMIN, UserRole.PROJECT_MANAGER)
     is_privileged = bool(current_user and current_user.role in PRIVILEGED_ROLES)
     target_emp_id = employee_id if is_privileged else current_user.id
-    cache_key = f"{target_emp_id}:{start_date}:{end_date}:{limit}"
-    now_ts = time.time()
-    cached = _RECORDS_CACHE.get(cache_key)
-    if cached and cached[0] > now_ts:
-        return cached[1]
 
     stmt = (
         select(AttendanceRecord, Employee.employee_code, Employee.full_name, Employee.department)
@@ -575,9 +560,6 @@ async def get_records(
         rec.department = dept
         out_records.append(rec)
 
-    if len(_RECORDS_CACHE) >= _RECORDS_CACHE_MAX_KEYS:
-        _RECORDS_CACHE.clear()
-    _RECORDS_CACHE[cache_key] = (now_ts + _RECORDS_CACHE_TTL, out_records)
     return out_records
 
 

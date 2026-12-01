@@ -449,80 +449,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
               updated.employeeId = updated.employeeId.replace('KS2707', 'KSS2407').replace('KS2407', 'KSS2407');
             }
 
-            const empName = (updated.fullName || (updated as any).name || '').toLowerCase();
-            const empCode = (updated.employeeId || '').toLowerCase();
-            const empId = (updated.id || (updated as any).uid || '').toLowerCase();
-
-            if (empId.includes('kss2407004') || empCode.includes('kss2407004') || empName.includes('asbin')) {
-              return {
-                ...updated,
-                earnLeaveBalance: 0,
-                sickLeaveBalance: 1,
-                approvedWfhDates: ['2026-08-28', '2026-08-29']
-              };
-            }
-            if (empId.includes('kss2407006') || empCode.includes('kss2407006') || empName.includes('mahesh') || empId === '8t19zoi3notdcgeye4bwsviwseq1') {
-              return {
-                ...updated,
-                earnLeaveBalance: 0,
-                sickLeaveBalance: 1,
-                approvedWfhDates: ['2026-08-27', '2026-08-29']
-              };
-            }
-            if (empId.includes('kss2407005') || empCode.includes('kss2407005') || empName.includes('thabeethal')) {
-              return {
-                ...updated,
-                status: 'Inactive',
-                earnLeaveBalance: 0,
-                sickLeaveBalance: 1
-              };
-            }
-            if (empId.includes('kss2407008') || empCode.includes('kss2407008') || empName.includes('pratiksha')) {
-              return {
-                ...updated,
-                employmentType: 'Trainee'
-              };
-            }
-            if (empId.includes('kss2407003') || empCode.includes('kss2407003') || empName.includes('koushik')) {
-              return {
-                ...updated,
-                earnLeaveBalance: 0,
-                sickLeaveBalance: 1
-              };
-            }
-            if (empId.includes('kss2407013') || empCode.includes('kss2407013') || empName.includes('akash')) {
-              return {
-                ...updated,
-                earnLeaveBalance: 1,
-                sickLeaveBalance: 0,
-                approvedWfhDates: []
-              };
-            }
-            if (empId === '8rxh6z3zzutmm26iqta1dhcpa8l1' || empCode === 'kss2407014' || empName.includes('jigy') || empName.includes('jing')) {
-              return {
-                ...updated,
-                earnLeaveBalance: 1,
-                sickLeaveBalance: 1
-              };
-            }
-            if (empId === 'kfab95lpbjoeylpkqawx4gxopgt2' || empCode === 'kss2407011' || empName.includes('jason')) {
-              return {
-                ...updated,
-                status: 'Inactive',
-                earnLeaveBalance: 1,
-                sickLeaveBalance: 0,
-                joiningDate: '2026-08-17'
-              };
-            }
-            if (empId === '4lj6efl4vytaemq24cjgq2hc7fe2' || empCode === 'kss2407017' || empName.includes('shruti')) {
-              return {
-                ...updated,
-                earnLeaveBalance: 2,
-                sickLeaveBalance: 0,
-                joiningDate: '2026-09-01'
-              };
-            }
-
             updated.profilePhotoUrl = getEmployeeAvatar(updated);
             return updated;
           });
@@ -534,10 +460,21 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   // 24-Hour Token Expiry / Session Timeout Validation (Fixes C20 Contract)
   const SESSION_MAX_AGE_MS = 24 * 60 * 60 * 1000;
   const clearPersistedSessionKeys = () => {
-    localStorage.removeItem('kss_v1_session');
-    localStorage.removeItem('kss_v1_session_email');
-    localStorage.removeItem('kss_v1_session_id');
-    localStorage.removeItem('kss_v1_session_timestamp');
+    removeAuthToken();
+    clearApiCache();
+    [
+      'kss_v1_session',
+      'kss_v1_session_email',
+      'kss_v1_session_id',
+      'kss_v1_session_timestamp',
+      'kss_v1_cached_active_employee',
+      'kss_v1_employees',
+      'kss_v1_attendance',
+      'kss_v1_leave_requests',
+      'kss_v1_audit_logs',
+    ].forEach(k => {
+      try { localStorage.removeItem(k); } catch {}
+    });
   };
 
   // ── Synchronous Boot Identity Resolver (Prevents Cross-Device Portal Bleed) ──
@@ -1387,18 +1324,24 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       try {
         const channel = new BroadcastChannel('kss_app_events');
         channel.onmessage = (event) => {
-          if ((event.data?.type === 'NEW_LEAVE_REQUEST' || event.data?.type === 'UPDATE_LEAVE_REQUEST') && event.data?.payload) {
+          if ((event.data?.type === 'NEW_LEAVE_REQUEST' || event.data?.type === 'UPDATE_LEAVE_REQUEST') && event.data?.payload?.id) {
             const req = event.data.payload;
             setLeaveRequests(prev => {
               const map = new Map<string, LeaveRequest>();
               prev.forEach(r => map.set(r.id, r));
-              map.set(req.id, req);
+              const existing = map.get(req.id);
+              if (existing) {
+                map.set(req.id, { ...existing, ...req });
+              } else if (req.employeeId && req.startDate) {
+                map.set(req.id, req as LeaveRequest);
+              }
               const updated = Array.from(map.values());
               try {
                 localStorage.setItem('kss_v1_leave_requests', JSON.stringify(updated));
               } catch {}
               return updated;
             });
+            fetchFastApiRecords(activeEmployeeRef.current, true);
           } else if (event.data?.type === 'CANCEL_LEAVE_REQUEST' && event.data?.payload?.id) {
             const reqId = event.data.payload.id;
             setLeaveRequests(prev => {
@@ -3626,7 +3569,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         // 1. Attendance Hydration (High priority for immediate Shift Active display)
         const recordLimit = 3500;
         const attPromise = getAttendanceRecordsApi(recordLimit, force).then((attList) => {
-          if (Array.isArray(attList) && attList.length > 0) {
+          if (!getAuthToken()) return;
+          if (Array.isArray(attList)) {
             const empMap = getEmpMap();
             const mappedAtt: AttendanceRecord[] = attList.map((r: any) => {
               const matchedEmp = empMap.get(String(r.employee_id)) || (r.employee_code ? empMap.get(String(r.employee_code)) : null) || (currentEmp?.id === String(r.employee_id) ? currentEmp : null);
@@ -3721,22 +3665,30 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
               };
             });
             setAttendance(prev => {
-              // Preserve any active optimistic open breaks that were started locally
+              // Only preserve a brand-new optimistic open break (< 10s old) if the server
+              // hasn't recorded or closed it yet, and never after checkout.
+              const nowMs = Date.now();
               const next = mappedAtt.map(freshRec => {
                 const prevRec = prev.find(p => p.id === freshRec.id || (p.employeeId === freshRec.employeeId && p.date === freshRec.date));
                 if (prevRec && Array.isArray(prevRec.breaks)) {
                   const prevOpenBreak = prevRec.breaks.find((b: any) => !b.endAt && !b.endTime);
-                  const freshOpenBreak = (freshRec.breaks || []).find((b: any) => !b.endAt && !b.endTime);
-                  // If prev had an open break that fresh doesn't have yet, keep it —
-                  // BUT ONLY if the fresh record is not already checked out.
-                  // After checkout, all breaks are closed server-side; never re-inject
-                  // a stale open break that would make the UI show "Shift Active" again.
+                  const freshBreaks = freshRec.breaks || [];
+                  const freshOpenBreak = freshBreaks.find((b: any) => !b.endAt && !b.endTime);
                   if (prevOpenBreak && !freshOpenBreak && !freshRec.checkOutAt) {
-                    const freshBreaks = freshRec.breaks || [];
-                    return {
-                      ...freshRec,
-                      breaks: [...freshBreaks, prevOpenBreak]
-                    };
+                    const prevStartMs = new Date(prevOpenBreak.startAt || (prevOpenBreak as any).startTime || 0).getTime();
+                    const isVeryRecentOptimistic = Number.isFinite(prevStartMs) && (nowMs - prevStartMs) < 10000;
+                    const alreadyClosedOnServer = freshBreaks.some((fb: any) => {
+                      if (!fb.endAt && !fb.endTime) return false;
+                      if (prevOpenBreak.id && fb.id && String(fb.id) === String(prevOpenBreak.id)) return true;
+                      const fbStartMs = new Date(fb.startAt || fb.startTime || 0).getTime();
+                      return Number.isFinite(fbStartMs) && Math.abs(fbStartMs - prevStartMs) < 5000;
+                    });
+                    if (isVeryRecentOptimistic && !alreadyClosedOnServer) {
+                      return {
+                        ...freshRec,
+                        breaks: [...freshBreaks, prevOpenBreak]
+                      };
+                    }
                   }
                 }
                 return freshRec;
@@ -3753,7 +3705,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         }).catch(() => {});
 
         // 2. Employees Hydration
-        const empPromise = getEmployeesApi(100).then((empList) => {
+        const empPromise = getEmployeesApi(500).then((empList) => {
           if (Array.isArray(empList) && empList.length > 0) {
             const mappedEmps: Employee[] = empList.map(e => {
               const mapped = mapBackendToFrontendEmployee(e);
@@ -3774,6 +3726,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             const cleanMapped = deduplicateEmployeeList(mappedEmps);
             setEmployees(cleanMapped);
             employeesRef.current = cleanMapped;
+            try {
+              localStorage.setItem('kss_v1_employees', JSON.stringify(cleanMapped));
+            } catch {}
             setActiveEmployee(prev => {
               if (!prev) return prev;
               const fresh = mappedEmps.find(e => e.id === prev.id || e.employeeId === prev.employeeId || (prev.email && e.email?.toLowerCase() === prev.email.toLowerCase()));
@@ -3796,7 +3751,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
         // 3. Leaves Hydration
         const leavePromise = getLeavesApi(1000).then((leaveList) => {
-          if (Array.isArray(leaveList) && leaveList.length > 0) {
+          if (!getAuthToken()) return;
+          if (Array.isArray(leaveList)) {
             const empMap = getEmpMap();
             const mappedLeaves: LeaveRequest[] = leaveList.map((l: any) => {
               const matchedEmp = empMap.get(String(l.employee_id)) || (l.employee_code ? empMap.get(String(l.employee_code)) : null) || (currentEmp?.id === String(l.employee_id) ? currentEmp : null);
@@ -3837,7 +3793,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
                 if (!r || !r.id || serverIds.has(r.id)) return false;
                 if (r.id === 'f5ff7b9f-8bf2-434f-830c-f4c7075464c0' || r.id === 'LR-MX01IDBY' || (r.reason || '').toLowerCase().trim() === 'testing') return false;
                 const reqTime = new Date(r.requestDate || (r as any).createdAt || 0).getTime();
-                return now - reqTime < 30000;
+                return now - reqTime < 10000;
               });
               const merged = [...cleanMapped, ...recentOptimistic];
               merged.sort((a, b) => {
@@ -3868,7 +3824,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         }).catch(() => {});
 
         const auditPromise = isSuperOrHr ? getAuditLogsApi(100).then((auditList) => {
-          if (Array.isArray(auditList) && auditList.length > 0) {
+          if (!getAuthToken()) return;
+          if (Array.isArray(auditList)) {
             const mappedAudit: AuditLog[] = auditList.map((a: any) => ({
               id: String(a.id),
               actorId: a.actor_id ? String(a.actor_id) : 'system',
@@ -3910,9 +3867,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           setIsAuthenticated(true);
           setIsSessionReady(true);
           setIsDemoMode(false);
-          if (!activeEmployee || (activeEmployee.id !== emp.id && activeEmployee.employeeId !== emp.employeeId)) {
-            fetchFastApiRecords(emp, true);
-          }
+          fetchFastApiRecords(emp, true);
         }
       }).catch((err) => {
         console.warn('[FastAPI] Token validation note:', err);
@@ -6749,22 +6704,23 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     // Sync to FastAPI Neon PostgreSQL
     const isRealUuid = Boolean(recordId && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(recordId));
-    if (updates.checkOutAt === null) {
-      undoCheckoutApi({ record_id: isRealUuid ? recordId : undefined, notes: updates.notes }).catch(err => {
-        console.warn('[FastAPI] Undo checkout sync failed:', err);
-      });
-    } else {
-      correctAttendanceApi({
-        record_id: isRealUuid ? recordId : undefined,
-        check_in_at: updates.checkInAt !== undefined ? updates.checkInAt : undefined,
-        check_out_at: updates.checkOutAt !== undefined ? updates.checkOutAt : undefined,
-        status: updates.status,
-        working_minutes: updates.workingMinutes,
-        notes: updates.notes,
-        clear_check_out: updates.checkOutAt === null
-      }).catch(err => {
-        console.warn('[FastAPI] updateAttendanceRecord sync failed:', err);
-      });
+    try {
+      if (updates.checkOutAt === null) {
+        await undoCheckoutApi({ record_id: isRealUuid ? recordId : undefined, notes: updates.notes });
+      } else {
+        await correctAttendanceApi({
+          record_id: isRealUuid ? recordId : undefined,
+          check_in_at: updates.checkInAt !== undefined ? updates.checkInAt : undefined,
+          check_out_at: updates.checkOutAt !== undefined ? updates.checkOutAt : undefined,
+          status: updates.status,
+          working_minutes: updates.workingMinutes,
+          notes: updates.notes,
+          clear_check_out: updates.checkOutAt === null
+        });
+      }
+      fetchFastApiRecords(activeEmployeeRef.current, true);
+    } catch (err) {
+      console.warn('[FastAPI] updateAttendanceRecord sync failed:', err);
     }
 
     // Best-effort Cloud Firestore sync when Firebase Auth session is active
@@ -6909,6 +6865,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             ...prev.filter(a => a.id !== String(apiRes.id) && !(a.date === record.date && (a.employeeId === record.employeeId || a.employeeCode === record.employeeCode)))
           ]);
         }
+        fetchFastApiRecords(activeEmployeeRef.current, true);
       } catch (e: any) {
         console.error('[FastAPI] correctAttendanceApi error:', e);
       }
@@ -6922,12 +6879,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         console.warn(`[Firestore] Attendance correction note:`, err);
       }
     }
-
-    // NOTE: Do NOT call fetchFastApiRecords here — the optimistic state update above
-    // (lines 6206-6260) is already correct and will immediately reflect in the UI.
-    // A broad refetch of the PM's own records would race-overwrite the corrected record
-    // before Neon has committed the new value. The Firestore setDoc above keeps
-    // the real-time listener in sync for the employee's own portal view.
 
     return { success: true, message: `Attendance for ${record.employeeName || 'employee'} updated.` };
   };
@@ -6997,6 +6948,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         emp?.fullName || employeeId,
         `Unmarked attendance record for ${date}`
       );
+      fetchFastApiRecords(activeEmployeeRef.current, true);
 
       return { success: true, message: `Attendance for ${date} has been unmarked.` };
     } catch (err: any) {
@@ -7265,7 +7217,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     if (typeof window !== 'undefined' && 'BroadcastChannel' in window) {
       try {
         const channel = new BroadcastChannel('kss_app_events');
-        channel.postMessage({ type: 'UPDATE_LEAVE_REQUEST', payload: { id, stage, decision } });
+        const statusUpdate = stage === 'CEO'
+          ? { ceoStatus: decision, status: isApproved ? 'Pending' : 'Rejected' }
+          : { ctoStatus: decision, status: isApproved ? 'Approved' : 'Rejected' };
+        channel.postMessage({ type: 'UPDATE_LEAVE_REQUEST', payload: { id, ...statusUpdate, updatedAt: nowIso } });
+        channel.close();
       } catch {}
     }
 

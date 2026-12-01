@@ -264,6 +264,7 @@ export const EmployeePortal: React.FC<EmployeePortalProps> = ({ activeTab, setAc
   const todayStr = getEmployeeWorkDate(new Date());
 
   // Latch for immediate, zero-flicker checkout completion in the current browser session
+  const lastLocalCheckoutMsRef = useRef<number>(0);
   const [sessionCheckedOutDate, setSessionCheckedOutDate] = useState<string | null>(() => {
     try {
       return localStorage.getItem(`kss_checked_out_${activeEmployee?.id}_${todayStr}`) === 'true' ? todayStr : null;
@@ -276,6 +277,26 @@ export const EmployeePortal: React.FC<EmployeePortalProps> = ({ activeTab, setAc
   // transactions actually write to ({uid}_{date}) and any duplicate that has a real
   // checkInAt, so the UI can never render a stale blank duplicate after check-in.
   const rawTodayRecord = resolveAttendanceRecord(attendance, activeEmployee, todayStr);
+
+  // Reconcile local checkout latch with live Neon DB state: if an Admin/PM undoes checkout
+  // (checkInAt exists and checkOutAt is cleared on the server), clear the stale local latch.
+  useEffect(() => {
+    const key = activeEmployee?.id ? `kss_checked_out_${activeEmployee.id}_${todayStr}` : null;
+    if (rawTodayRecord?.checkInAt && !rawTodayRecord?.checkOutAt) {
+      if (sessionCheckedOutDate === todayStr && Date.now() - lastLocalCheckoutMsRef.current > 5000) {
+        setSessionCheckedOutDate(null);
+        if (key) {
+          try { localStorage.removeItem(key); } catch {}
+        }
+      }
+    } else if (key && sessionCheckedOutDate === null) {
+      try {
+        if (localStorage.getItem(key) === 'true' && (!rawTodayRecord || rawTodayRecord.checkOutAt)) {
+          setSessionCheckedOutDate(todayStr);
+        }
+      } catch {}
+    }
+  }, [rawTodayRecord?.id, rawTodayRecord?.checkInAt, rawTodayRecord?.checkOutAt, activeEmployee?.id, todayStr, sessionCheckedOutDate]);
   const todayRecord = React.useMemo(() => {
     if (sessionCheckedOutDate === todayStr && rawTodayRecord && !rawTodayRecord.checkOutAt) {
       const coIso = new Date().toISOString();
@@ -986,6 +1007,7 @@ export const EmployeePortal: React.FC<EmployeePortalProps> = ({ activeTab, setAc
       toast.success(res.message || 'Checked out successfully.');
       setActiveBreak(null);
       lastBreakActionRef.current = null;
+      lastLocalCheckoutMsRef.current = Date.now();
       setSessionCheckedOutDate(todayStr);
       try {
         localStorage.setItem(`kss_checked_out_${activeEmployee?.id}_${todayStr}`, 'true');
