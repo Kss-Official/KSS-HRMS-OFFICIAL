@@ -463,6 +463,8 @@ export async function correctAttendanceApi(params: {
   status?: string;
   working_minutes?: number;
   notes?: string;
+  is_wfh?: boolean;
+  clear_check_in?: boolean;
   clear_check_out?: boolean;
 }): Promise<any> {
   return apiRequest('/attendance/correction', {

@@ -198,7 +198,7 @@ export const PMAttendanceCycleSection: React.FC = () => {
           <div className="flex flex-wrap items-center gap-2 mb-1.5">
             <span className="text-[10px] font-black uppercase tracking-widest px-2.5 py-0.5 rounded-md bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 flex items-center gap-1.5">
               <Sparkles className="w-3 h-3 text-emerald-400" />
-              Payroll Attendance Cycle (30 Days Standard)
+              Payroll Attendance Cycle ({cycleDates.length} Days)
             </span>
             <span className="text-[10px] font-mono text-slate-500 bg-slate-800/60 px-2 py-0.5 rounded">
               High-Level Executive Format
@@ -208,7 +208,7 @@ export const PMAttendanceCycleSection: React.FC = () => {
             Employee Attendance Ledger
           </h2>
           <p className="text-xs text-slate-400 mt-1 max-w-2xl leading-relaxed">
-            Full 30-day standard monthly cycle attendance audit with day-by-day roster, rostered work days, payable days, and LOP days — ready for higher official submission.
+            Full {cycleDates.length}-day monthly cycle attendance audit with day-by-day roster, rostered work days, payable days, and LOP days — ready for higher official submission.
           </p>
         </div>
 
@@ -364,9 +364,9 @@ export const PMAttendanceCycleSection: React.FC = () => {
         <div className="bg-slate-800/50 border border-slate-700/60 rounded-2xl p-3.5 flex flex-col">
           <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Cycle Span</span>
           <span className="text-xl font-black text-blue-400 mt-1">
-            {metricsList.length > 0 ? Math.max(...metricsList.map(m => m.calendarDays)) : 30} Days
+            {cycleDates.length} Days
           </span>
-          <span className="text-[10px] text-slate-500 mt-auto">Standard 30-day cycle</span>
+          <span className="text-[10px] text-slate-500 mt-auto">Actual cycle days (27th–26th)</span>
         </div>
 
         <div className="bg-slate-800/50 border border-slate-700/60 rounded-2xl p-3.5 flex flex-col">

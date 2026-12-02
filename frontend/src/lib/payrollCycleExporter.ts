@@ -249,12 +249,10 @@ export function computeEmployeeCycleMetrics(
   const effectiveCycleStart = (joinDate && joinDate > startDate) ? joinDate : startDate;
   const effectiveDates = generateConsecutiveDates(effectiveCycleStart, endDate);
 
-  // calendarDays = number of calendar days the employee was active in this cycle.
-  // Standard monthly salary cycle is standardized to 30 days total working / cycle days.
-  // For full-cycle employees (whose active span is >= 30 days), this equals 30 days.
-  // For mid-cycle joiners (e.g. joined Sep 1), it is pro-rated to their actual active days (e.g. 26).
-  const rawCalendarDays = effectiveDates.length;
-  const calendarDays = rawCalendarDays >= 30 ? 30 : rawCalendarDays;
+  // calendarDays = actual number of calendar days the employee was active in this cycle.
+  // For a 27th-to-26th cycle, this equals the exact calendar span (e.g., 31 for 27 Oct–26 Nov, 30 for 27 Nov–26 Dec).
+  // For mid-cycle joiners (e.g. joined Sep 1 in Aug 27–Sep 26), it is pro-rated to their actual active days (e.g. 26).
+  const calendarDays = effectiveDates.length;
 
 
 
@@ -523,8 +521,8 @@ export function computeEmployeeCycleMetrics(
     }
   }
 
-  // Calculate Payable Days on a 30-day standard monthly cycle basis:
-  // For an employee with full attendance / excused absence, payable days = calendarDays (30).
+  // Calculate Payable Days based on the employee's actual cycle days:
+  // For an employee with full attendance / excused absence, payable days = calendarDays.
   // Each day of unexcused Loss of Pay directly deducts 1 payable day, each Half Day deducts 0.5.
   // Unexempt employees with zero attendance/leaves receive 0 payable days.
   const attendedOrExcused = presentOfficeDays + wfhDays + paidLeaveDays + (halfDays * 0.5);
@@ -539,8 +537,8 @@ export function computeEmployeeCycleMetrics(
   const allowances = 2000;
   const grossSalary = baseSalary + allowances;
 
-  // Pro-rate per-day rate based on 30-day standard cycle (or employee's calendar days)
-  const perDayRate = calendarDays > 0 ? Math.round(grossSalary / calendarDays) : Math.round(grossSalary / 30);
+  // Pro-rate per-day rate based on actual cycle days
+  const perDayRate = calendarDays > 0 ? Math.round(grossSalary / calendarDays) : Math.round(grossSalary / (dates.length || 30));
   const lopDeduction = Math.round(perDayRate * lossOfPayDays);
   const netPayableSalary = Math.max(0, grossSalary - lopDeduction);
 
@@ -785,7 +783,7 @@ export async function generateAndDownloadPayrollCycleExcel(options: CycleExportO
   ws1.getCell('A5').fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'DBEAFE' } };
 
   ws1.mergeCells('E5:I5');
-  ws1.getCell('E5').value = `Cycle Span: 30 Calendar Days (${startDate} to ${endDate})`;
+  ws1.getCell('E5').value = `Cycle Span: ${dates.length} Calendar Days (${startDate} to ${endDate})`;
   ws1.getCell('E5').font = { bold: true, size: 10, color: { argb: '0F766E' } };
   ws1.getCell('E5').alignment = { horizontal: 'center', vertical: 'middle' };
   ws1.getCell('E5').fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'CCFBF1' } };
@@ -1006,16 +1004,16 @@ export async function generateAndDownloadPayrollCycleExcel(options: CycleExportO
   };
 
   // ─────────────────────────────────────────────────────────────────────────────
-  // SHEET 2: Daily Attendance Matrix (26 to 26)
+  // SHEET 2: Daily Attendance Matrix (27 to 26)
   // ─────────────────────────────────────────────────────────────────────────────
-  const ws2 = workbook.addWorksheet('Daily Attendance (26 to 26)', {
+  const ws2 = workbook.addWorksheet('Daily Attendance (27 to 26)', {
     views: [{ state: 'frozen', xSplit: 3, ySplit: 6, activeCell: 'D7' }]
   });
 
   // Top Title Banner
   ws2.mergeCells(1, 1, 1, 5 + dates.length + 7);
   const titleCell2 = ws2.getCell(1, 1);
-  titleCell2.value = `KALPANAAA SOFTWARE SOLUTIONS | 26-TO-26 DAY-BY-DAY ATTENDANCE ROSTER MATRIX (${startDate} to ${endDate})`;
+  titleCell2.value = `KALPANAAA SOFTWARE SOLUTIONS | 27-TO-26 DAY-BY-DAY ATTENDANCE ROSTER MATRIX (${startDate} to ${endDate})`;
   titleCell2.font = { name: 'Calibri', size: 14, bold: true, color: { argb: 'FFFFFF' } };
   titleCell2.alignment = { horizontal: 'center', vertical: 'middle' };
   titleCell2.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: NAVY_HEADER } };

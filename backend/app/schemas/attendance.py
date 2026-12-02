@@ -91,6 +91,8 @@ class AttendanceCorrectionRequest(BaseModel):
     status: Optional[str] = None
     working_minutes: Optional[int] = None
     notes: Optional[str] = None
+    is_wfh: Optional[bool] = None
+    clear_check_in: Optional[bool] = False
     clear_check_out: Optional[bool] = False
 
 class BiometricMatchResponse(BaseModel):

@@ -63,10 +63,6 @@ def validate_descriptor(vec: Optional[List[float]]) -> List[float]:
     return floats
 
 
-def invalidate_records_cache() -> None:
-    _RECORDS_CACHE.clear()
-
-
 def calculate_distance_meters(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     R = 6371000  # Earth radius in meters
     phi1 = math.radians(lat1)
@@ -581,12 +577,8 @@ def map_attendance_status(val: Optional[str]) -> Optional[AttendanceStatus]:
     return mapping.get(cleaned, AttendanceStatus.PRESENT)
 
 
-async def _apply_attendance_correction(
-    payload: AttendanceCorrectionRequest,
-    record_id: Optional[UUID],
-    db: AsyncSession,
-    current_user: Employee
-):
+def _require_attendance_override_auth(current_user: Employee) -> None:
+    """Ensure only Project Managers, Tech Leads, HR Admins, and Super Admins can modify attendance."""
     is_authorized = (
         current_user.role in (UserRole.SUPER_ADMIN, UserRole.HR_ADMIN, UserRole.PROJECT_MANAGER, UserRole.TECH_LEAD)
         or (current_user.employee_code and current_user.employee_code.upper() in ("KSS2407013", "KSS2407003", "KSS2407012"))
@@ -597,6 +589,15 @@ async def _apply_attendance_correction(
             status_code=403,
             detail="Access Denied: Only Project Managers, Tech Leads, HR Admins, and Super Admins can override attendance."
         )
+
+
+async def _apply_attendance_correction(
+    payload: AttendanceCorrectionRequest,
+    record_id: Optional[UUID],
+    db: AsyncSession,
+    current_user: Employee
+):
+    _require_attendance_override_auth(current_user)
 
     target_record_id = record_id or payload.record_id
 
@@ -648,37 +649,62 @@ async def _apply_attendance_correction(
         target_emp = (await db.execute(select(Employee).where(Employee.id == rec.employee_id))).scalar_one_or_none()
 
     # 4. Apply updates
-    if payload.check_in_at is not None:
+    if payload.clear_check_in:
+        rec.check_in_at = None
+        rec.check_out_at = None
+        rec.working_minutes = 0
+        rec.is_wfh = False
+    elif payload.check_in_at is not None:
         rec.check_in_at = payload.check_in_at
+
     if payload.clear_check_out:
         rec.check_out_at = None
         rec.working_minutes = 0
         if not payload.status:
             rec.status = AttendanceStatus.PRESENT
-    elif payload.check_out_at is not None:
+    elif not payload.clear_check_in and payload.check_out_at is not None:
         rec.check_out_at = payload.check_out_at
+
     if payload.status:
         st = map_attendance_status(payload.status)
         if st:
             rec.status = st
             if st == AttendanceStatus.WORK_FROM_HOME:
                 rec.is_wfh = True
-    if payload.clear_check_out:
+            elif payload.is_wfh is None:
+                rec.is_wfh = False
+            if st in (AttendanceStatus.ON_LEAVE, AttendanceStatus.ABSENT) and payload.check_in_at is None:
+                rec.check_in_at = None
+                rec.check_out_at = None
+                rec.working_minutes = 0
+                rec.is_wfh = False
+
+    if payload.is_wfh is not None:
+        rec.is_wfh = bool(payload.is_wfh)
+
+    if payload.clear_check_in or payload.clear_check_out:
+        rec.working_minutes = 0
+    elif rec.status in (AttendanceStatus.ON_LEAVE, AttendanceStatus.ABSENT) and rec.check_in_at is None:
         rec.working_minutes = 0
     elif payload.working_minutes is not None:
         rec.working_minutes = payload.working_minutes
     elif rec.check_in_at and rec.check_out_at:
         gross_secs = (rec.check_out_at - rec.check_in_at).total_seconds()
         rec.working_minutes = max(0, int(gross_secs / 60))
-    if payload.notes:
+
+    if payload.notes and payload.notes != rec.notes:
         rec.notes = payload.notes if not rec.notes else f"{rec.notes} | {payload.notes}"
 
+    if payload.status or payload.check_in_at is not None or payload.clear_check_in or payload.is_wfh is not None:
+        rec.attendance_method = AttendanceMethod.HR_CORRECTION
     rec.corrected_by_id = current_user.id
     rec.updated_at = datetime.now(timezone.utc)
 
     invalidate_records_cache()
     await db.commit()
-    await db.refresh(rec)
+    rec = (await db.execute(
+        select(AttendanceRecord).where(AttendanceRecord.id == rec.id).options(selectinload(AttendanceRecord.breaks))
+    )).scalar_one()
 
     out = AttendanceRecordOut.model_validate(rec)
     if target_emp:
@@ -725,6 +751,7 @@ async def delete_attendance_record(
     db: AsyncSession = Depends(get_db),
     current_user: Employee = Depends(get_current_user)
 ):
+    _require_attendance_override_auth(current_user)
     rec = (await db.execute(
         select(AttendanceRecord).where(AttendanceRecord.id == record_id).options(selectinload(AttendanceRecord.breaks))
     )).scalar_one_or_none()
@@ -746,6 +773,7 @@ async def delete_attendance_record_by_date(
     db: AsyncSession = Depends(get_db),
     current_user: Employee = Depends(get_current_user)
 ):
+    _require_attendance_override_auth(current_user)
     rec = None
     # 1. Try by record_id UUID
     if record_id:

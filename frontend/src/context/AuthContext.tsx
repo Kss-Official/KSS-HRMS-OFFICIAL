@@ -3621,7 +3621,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
               let cleanMethod: AttendanceMethod = 'Self Portal';
               if (rawMethod.includes('FACE') || rawMethod.includes('RECOGNITION')) cleanMethod = 'Facial Recognition';
               else if (rawMethod.includes('BIOMETRIC')) cleanMethod = 'Biometric';
-              else if (rawMethod.includes('MANUAL') || rawMethod.includes('ADMIN')) cleanMethod = 'Manual Admin';
+              else if (rawMethod.includes('MANUAL') || rawMethod.includes('ADMIN') || rawMethod.includes('CORRECTION') || rawMethod.includes('OVERRIDE')) cleanMethod = 'Manual Admin';
               else if (rawMethod.includes('QR')) cleanMethod = 'QR Code';
               else if (rawMethod.includes('PORTAL')) cleanMethod = 'Self Portal';
 
@@ -6746,6 +6746,31 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
    *    `synthetic_*` id would have created a junk document under a fabricated
    *    key, invisible to every resolver and missing date/employeeId/status.
    */
+  const isUuidString = (val?: string | null): boolean =>
+    Boolean(val && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(val));
+
+  const ensureFastApiJwt = async (): Promise<string | null> => {
+    let currentJwt = getAuthToken();
+    if (!currentJwt && auth.currentUser) {
+      try {
+        const fbToken = await Promise.race([
+          auth.currentUser.getIdToken(false),
+          new Promise<null>(resolve => setTimeout(() => resolve(null), 2500))
+        ]).catch(() => null);
+        const syncRes = await syncFirebaseSessionApi(auth.currentUser.email, auth.currentUser.uid, fbToken);
+        currentJwt = syncRes?.access_token || getAuthToken();
+      } catch (tokenErr) {
+        console.warn('[FastAPI] Fallback token sync failed:', tokenErr);
+      }
+    }
+    return currentJwt;
+  };
+
+  /**
+   * PM / Admin Attendance Correction & Override.
+   * Persists directly to Neon PostgreSQL via FastAPI before confirming success,
+   * so optimistic UI never silently reports success on a failed backend write.
+   */
   const applyAttendanceCorrection = async (
     record: AttendanceRecord & { isSynthetic?: boolean },
     updates: Partial<AttendanceRecord>
@@ -6757,8 +6782,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       ? getAttendanceDocId(getCanonicalEmployeeUid(emp || record, undefined), record.date)
       : record.id;
 
-    // A synthetic row has no stored doc, so the write must carry every field the
-    // listeners and queries depend on — not just the corrected ones.
     const actingUid = user?.uid || auth.currentUser?.uid || null;
     const seed = record.isSynthetic
       ? {
@@ -6769,9 +6792,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           employeeCode: record.employeeCode,
           employeeName: record.employeeName,
           department: record.department || 'Engineering',
-          // pmUid: include the acting manager's UID so the Firestore zero-read
-          // fast-path (pmUid == request.auth.uid) passes for PM/HR corrections
-          // without burning through the 10-get() per-evaluation limit.
           pmUid: actingUid || emp?.pmUid || emp?.reportingManagerUid || '',
           date: record.date,
           checkInAt: null,
@@ -6789,10 +6809,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       ...seed,
       ...updates,
       correctedBy: activeEmployee?.fullName || user?.email || 'System',
-      // correctedByUid is the zero-read fast-path key checked first in Firestore
-      // rules — always set it so PM/HR corrections never hit the 10-get() limit.
       correctedByUid: actingUid,
-      // Also stamp pmUid on existing-doc updates so the rule fast-path fires.
       pmUid: (seed as any).pmUid || actingUid || emp?.pmUid || emp?.reportingManagerUid || '',
       correctedAt: serverTimestamp(),
       updatedAt: serverTimestamp()
@@ -6805,70 +6822,93 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       updatedAt: new Date().toISOString()
     };
 
-    setAttendance(prev => {
-      const filtered = prev.filter(a => a.id !== targetId && !(a.date === record.date && (a.employeeId === record.employeeId || a.employeeCode === record.employeeCode)));
-      return [updatedRecord, ...filtered];
-    });
-
-    addAuditLog(
-      'ATTENDANCE_CORRECTION',
-      record.employeeName || targetId,
-      `${record.isSynthetic ? 'Created' : 'Updated'} ${record.date}: ${Object.keys(updates).join(', ')}`
-    );
-
-    // 100% NEON POSTGRESQL PRIMARY ATTENDANCE CORRECTION
-    let currentJwt = getAuthToken();
-    if (!currentJwt && auth.currentUser) {
-      try {
-        const fbToken = await Promise.race([
-          auth.currentUser.getIdToken(false),
-          new Promise<null>(resolve => setTimeout(() => resolve(null), 2500))
-        ]).catch(() => null);
-        const syncRes = await syncFirebaseSessionApi(auth.currentUser.email, auth.currentUser.uid, fbToken);
-        currentJwt = syncRes?.access_token || getAuthToken();
-      } catch (tokenErr) {
-        console.warn('[FastAPI] Fallback token sync failed:', tokenErr);
-      }
+    const currentJwt = await ensureFastApiJwt();
+    if (!currentJwt) {
+      return { success: false, message: 'Authentication session expired. Please sign in again.' };
     }
 
-    if (getAuthToken()) {
-      const empCode = emp?.employeeId || record.employeeCode;
-      const empUuid = emp?.id && !emp.id.startsWith('emp-') ? emp.id : undefined;
-      const isRealUuid = Boolean(record.id && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(record.id));
+    const empCode = emp?.employeeId || record.employeeCode;
+    const empUuid = isUuidString(emp?.id)
+      ? emp!.id
+      : (isUuidString(record.employeeId) ? record.employeeId : undefined);
+    const nextCheckIn = updates.checkInAt !== undefined ? updates.checkInAt : record.checkInAt;
+    const nextCheckOut = updates.checkOutAt !== undefined ? updates.checkOutAt : record.checkOutAt;
+    const nextStatus = (updates.status || record.status) as AttendanceStatus;
+    const rawWorkingMins = updates.workingMinutes !== undefined ? updates.workingMinutes : record.workingMinutes;
+    const cleanWorkingMins = rawWorkingMins !== undefined && rawWorkingMins !== null && Number.isFinite(Number(rawWorkingMins))
+      ? Math.max(0, Math.round(Number(rawWorkingMins)))
+      : undefined;
+    const nextIsWfh = updates.isWfh !== undefined
+      ? updates.isWfh
+      : (updates.status ? updates.status === 'Work From Home' : undefined);
 
-      try {
-        const apiRes = await correctAttendanceApi({
-          record_id: isRealUuid ? record.id : undefined,
-          employee_id: empUuid,
-          employee_code: empCode,
-          date: record.date,
-          check_in_at: updates.checkInAt !== undefined ? updates.checkInAt : record.checkInAt,
-          check_out_at: updates.checkOutAt !== undefined ? updates.checkOutAt : record.checkOutAt,
-          status: updates.status || record.status,
-          working_minutes: updates.workingMinutes !== undefined ? updates.workingMinutes : record.workingMinutes,
-          notes: updates.notes || record.notes,
-          clear_check_out: updates.checkOutAt === null
-        });
+    try {
+      const apiRes = await correctAttendanceApi({
+        record_id: isUuidString(record.id) ? record.id : undefined,
+        employee_id: empUuid,
+        employee_code: empCode,
+        date: record.date,
+        check_in_at: nextCheckIn,
+        check_out_at: nextCheckOut,
+        status: nextStatus,
+        working_minutes: cleanWorkingMins,
+        notes: updates.notes || record.notes,
+        is_wfh: nextIsWfh,
+        clear_check_in: updates.checkInAt === null,
+        clear_check_out: updates.checkOutAt === null
+      });
 
-        if (apiRes && apiRes.id) {
-          const freshMapped: AttendanceRecord = {
-            ...updatedRecord,
-            id: String(apiRes.id),
-            status: (updates.status || record.status) as AttendanceStatus,
-            checkInAt: updates.checkInAt !== undefined ? updates.checkInAt : record.checkInAt,
-            checkOutAt: updates.checkOutAt !== undefined ? updates.checkOutAt : record.checkOutAt,
-            workingMinutes: updates.workingMinutes !== undefined ? updates.workingMinutes : record.workingMinutes,
-            updatedAt: new Date().toISOString()
-          };
-          setAttendance(prev => [
-            freshMapped,
-            ...prev.filter(a => a.id !== String(apiRes.id) && !(a.date === record.date && (a.employeeId === record.employeeId || a.employeeCode === record.employeeCode)))
-          ]);
-        }
-        fetchFastApiRecords(activeEmployeeRef.current, true);
-      } catch (e: any) {
-        console.error('[FastAPI] correctAttendanceApi error:', e);
-      }
+      const resolvedStatus = (apiRes?.status
+        ? (String(apiRes.status).toUpperCase() === 'WORK_FROM_HOME'
+          ? 'Work From Home'
+          : String(apiRes.status).toUpperCase() === 'ON_LEAVE'
+          ? 'On Leave'
+          : String(apiRes.status).toUpperCase() === 'HALF_DAY'
+          ? 'Half Day'
+          : String(apiRes.status).toUpperCase() === 'LATE'
+          ? 'Late'
+          : String(apiRes.status).toUpperCase() === 'ABSENT'
+          ? 'Absent'
+          : String(apiRes.status).toUpperCase() === 'HOLIDAY'
+          ? 'Holiday'
+          : 'Present')
+        : nextStatus) as AttendanceStatus;
+
+      const freshMapped: AttendanceRecord = {
+        ...updatedRecord,
+        id: apiRes?.id ? String(apiRes.id) : targetId,
+        status: resolvedStatus,
+        isWfh: apiRes?.is_wfh !== undefined ? Boolean(apiRes.is_wfh) : Boolean(nextIsWfh),
+        checkInAt: apiRes && 'check_in_at' in apiRes ? formatTimestampToISO(apiRes.check_in_at) : nextCheckIn,
+        checkOutAt: apiRes && 'check_out_at' in apiRes ? formatTimestampToISO(apiRes.check_out_at) : nextCheckOut,
+        workingMinutes: apiRes?.working_minutes !== undefined ? Number(apiRes.working_minutes) : (cleanWorkingMins ?? 0),
+        attendanceMethod: 'Manual Admin',
+        updatedAt: apiRes?.updated_at || new Date().toISOString()
+      };
+
+      setAttendance(prev => [
+        freshMapped,
+        ...prev.filter(a =>
+          a.id !== targetId &&
+          a.id !== freshMapped.id &&
+          !(a.date === record.date && (a.employeeId === record.employeeId || a.employeeCode === record.employeeCode || (empCode && a.employeeCode === empCode)))
+        )
+      ]);
+
+      addAuditLog(
+        'ATTENDANCE_CORRECTION',
+        record.employeeName || targetId,
+        `${record.isSynthetic ? 'Created' : 'Updated'} ${record.date}: ${Object.keys(updates).join(', ')}`
+      );
+
+      fetchFastApiRecords(activeEmployeeRef.current, true);
+    } catch (e: any) {
+      console.error('[FastAPI] correctAttendanceApi error:', e);
+      fetchFastApiRecords(activeEmployeeRef.current, true);
+      return {
+        success: false,
+        message: e?.message || 'Failed to save attendance update to server.'
+      };
     }
 
     if (USE_FIREBASE_FIRESTORE && auth.currentUser) {
@@ -6885,7 +6925,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   /**
    * Unmark attendance record for an employee on a given date.
-   * Completely removes the record from PostgreSQL (Neon), Firestore, and React state,
+   * Removes the record from PostgreSQL (Neon) first, then updates React state,
    * restoring the date to its default unmarked/pre-joining state.
    */
   const unmarkAttendanceRecord = async (
@@ -6898,38 +6938,41 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       const canonicalUid = emp ? getCanonicalEmployeeUid(emp, undefined) : employeeId;
       const targetDocId = recordId || getAttendanceDocId(canonicalUid, date);
 
+      const currentJwt = await ensureFastApiJwt();
+      if (!currentJwt) {
+        return { success: false, message: 'Authentication session expired. Please sign in again.' };
+      }
+
       // 1. Delete from FastAPI Neon PostgreSQL
       const empCode = emp?.employeeId || employeeId;
-      const empUuid = emp?.id && !emp.id.startsWith('emp-') ? emp.id : undefined;
-      try {
-        await deleteAttendanceRecordApi({
-          record_id: recordId,
-          employee_id: empUuid,
-          employee_code: empCode,
-          date: date
-        });
-      } catch (apiErr) {
-        console.warn('[FastAPI] Unmark delete failed or offline:', apiErr);
-      }
+      const empUuid = isUuidString(emp?.id)
+        ? emp!.id
+        : (isUuidString(employeeId) ? employeeId : undefined);
+      await deleteAttendanceRecordApi({
+        record_id: isUuidString(recordId) ? recordId : undefined,
+        employee_id: empUuid,
+        employee_code: empCode,
+        date: date
+      });
 
-      // 2. Delete document from Firestore
-      await deleteDoc(doc(db, 'attendance', targetDocId)).catch(() => {});
-
-      // Proactively delete alternative doc ID formats (legacy code/id prefixes)
-      if (emp?.employeeId) {
-        await deleteDoc(doc(db, 'attendance', `${emp.employeeId}_${date}`)).catch(() => {});
-      }
-      if (emp?.id && emp.id !== targetDocId) {
-        await deleteDoc(doc(db, 'attendance', `${emp.id}_${date}`)).catch(() => {});
+      // 2. Delete document from Firestore if enabled
+      if (USE_FIREBASE_FIRESTORE) {
+        await deleteDoc(doc(db, 'attendance', targetDocId)).catch(() => {});
+        if (emp?.employeeId) {
+          await deleteDoc(doc(db, 'attendance', `${emp.employeeId}_${date}`)).catch(() => {});
+        }
+        if (emp?.id && emp.id !== targetDocId) {
+          await deleteDoc(doc(db, 'attendance', `${emp.id}_${date}`)).catch(() => {});
+        }
       }
 
       // 3. Remove from local attendance state immediately
       setAttendance(prev => prev.filter(a => {
         if (a.id === targetDocId || (recordId && a.id === recordId)) return false;
-        const matchesEmp = a.employeeId === employeeId || 
-                           a.employeeCode === employeeId || 
+        const matchesEmp = a.employeeId === employeeId ||
+                           a.employeeCode === employeeId ||
                            (emp && (
-                             a.employeeId === emp.id || 
+                             a.employeeId === emp.id ||
                              a.employeeCode === emp.employeeId ||
                              a.employeeId === emp.employeeId ||
                              a.employeeCode === emp.id
@@ -6953,6 +6996,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       return { success: true, message: `Attendance for ${date} has been unmarked.` };
     } catch (err: any) {
       console.error('unmarkAttendanceRecord error:', err);
+      fetchFastApiRecords(activeEmployeeRef.current, true);
       return { success: false, message: err?.message || 'Failed to unmark attendance record.' };
     }
   };

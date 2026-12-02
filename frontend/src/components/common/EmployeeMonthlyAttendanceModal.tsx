@@ -1136,6 +1136,86 @@ export const EmployeeMonthlyAttendanceModal: React.FC<EmployeeMonthlyAttendanceM
 
   const todayStr = todayInIST();
 
+  const resolveCalendarDayState = (dateFormatted: string, rec?: AttendanceRecord) => {
+    const nonWorking = isNonWorkingDay(dateFormatted, holidayDates);
+    const holidayInfo = getHolidayInfo(dateFormatted);
+    const isFuture = dateFormatted > todayStr;
+
+    const currentJoinDate = joiningDateValue || employee.joiningDate || (employee as any).joining_date;
+    const effectiveStartDate = currentJoinDate && currentJoinDate > COMPANY_START_DATE ? currentJoinDate : COMPANY_START_DATE;
+    const hasRecordedWork = rec && (rec.checkInAt || rec.status === 'Present' || rec.status === 'Work From Home' || rec.status === 'Late' || rec.status === 'Half Day');
+    const isPreInception = dateFormatted < effectiveStartDate && !hasRecordedWork;
+
+    const isReqApproved = (l: any) => l.status === 'Approved' || l.status === 'APPROVED' || l.ceoStatus === 'Approved' || l.ceoStatus === 'APPROVED';
+    const wfhReq = empLeaveRequests.find(l => isReqApproved(l) && (isWfhType(l.type) || isWfhType(l.leaveCategory)) && dateFormatted >= (l.startDate || (l as any).fromDate) && dateFormatted <= (l.endDate || (l as any).toDate || l.startDate));
+    const isApprovedLeave = empLeaveRequests.some(l => isReqApproved(l) && !isWfhType(l.type) && !isWfhType(l.leaveCategory) && dateFormatted >= (l.startDate || (l as any).fromDate) && dateFormatted <= (l.endDate || (l as any).toDate || l.startDate));
+    const isApprovedWfh = !isApprovedLeave && (!!wfhReq || (employee.approvedWfhDates || []).includes(dateFormatted) || ((settings as any)?.companyWideWfhDates || []).includes(dateFormatted) || (rec && (rec.isWfh === true || rec.status === 'Work From Home')));
+
+    type DayCategory = 'PreInception' | 'Leave' | 'WFH' | 'Late' | 'Present' | 'Holiday' | 'Half Day' | 'Absent' | 'Upcoming' | 'Not Checked In';
+    let category: DayCategory = 'Absent';
+    let label = 'Absent';
+
+    if (isPreInception) {
+      category = 'PreInception';
+      label = '—';
+    } else if (rec) {
+      if (rec.status === 'On Leave') {
+        category = 'Leave';
+        label = 'Leave';
+      } else if (rec.isWfh || rec.status === 'Work From Home') {
+        category = 'WFH';
+        label = 'WFH';
+      } else if (rec.status === 'Holiday') {
+        category = 'Holiday';
+        label = holidayInfo ? holidayInfo.name : 'Holiday';
+      } else if (rec.status === 'Half Day') {
+        category = 'Half Day';
+        label = 'Half Day';
+      } else if (rec.status === 'Absent') {
+        category = 'Absent';
+        label = 'Absent';
+      } else if (rec.status === 'Late' || (rec.checkInAt && isLateCheckIn(rec.checkInAt) && rec.attendanceMethod !== 'Manual Admin')) {
+        category = 'Late';
+        label = 'Late';
+      } else if (rec.status === 'Present' || rec.checkInAt) {
+        category = 'Present';
+        label = 'Present';
+      } else if (isApprovedLeave) {
+        category = 'Leave';
+        label = 'Leave';
+      } else if (nonWorking) {
+        category = 'Holiday';
+        label = holidayInfo ? holidayInfo.name : 'Holiday';
+      } else if (dateFormatted < todayStr) {
+        category = 'Absent';
+        label = 'Absent';
+      } else {
+        category = 'Not Checked In';
+        label = 'Not Checked In';
+      }
+    } else if (isApprovedLeave) {
+      category = 'Leave';
+      label = 'Leave';
+    } else if (isApprovedWfh) {
+      category = 'WFH';
+      label = 'WFH';
+    } else if (nonWorking) {
+      category = 'Holiday';
+      label = holidayInfo ? holidayInfo.name : 'Weekly Off';
+    } else if (isFuture) {
+      category = 'Upcoming';
+      label = 'Upcoming';
+    } else if (dateFormatted === todayStr) {
+      category = 'Not Checked In';
+      label = 'Not Checked In';
+    } else {
+      category = 'Absent';
+      label = 'Absent';
+    }
+
+    return { category, label, nonWorking, isFuture, isPreInception };
+  };
+
   // Monthly Counts
   let presentDays = 0;
   let lateDays = 0;
@@ -1147,48 +1227,13 @@ export const EmployeeMonthlyAttendanceModal: React.FC<EmployeeMonthlyAttendanceM
   for (let d = 1; d <= daysInMonth; d++) {
     const dateFormatted = `${selectedYearMonth}-${String(d).padStart(2, '0')}`;
     const rec = recordsByDate.get(dateFormatted);
-    const nonWorking = isNonWorkingDay(dateFormatted, holidayDates);
-    const isFuture = dateFormatted > todayStr;
-
-    const currentJoinDate = joiningDateValue || employee.joiningDate || (employee as any).joining_date;
-    const effectiveStartDate = currentJoinDate && currentJoinDate > COMPANY_START_DATE ? currentJoinDate : COMPANY_START_DATE;
-    const hasRecordedWork = rec && (rec.checkInAt || rec.status === 'Present' || rec.status === 'Work From Home' || rec.status === 'Late' || rec.status === 'Half Day');
-    const isPreInception = dateFormatted < effectiveStartDate && !hasRecordedWork;
-    if (isPreInception) {
-      // Days before company start (27 July 2026) or before employee joining date are unmarked (not present, late, or absent)
-      continue;
-    }
-
-    const isReqApproved = (l: any) => l.status === 'Approved' || l.status === 'APPROVED' || l.ceoStatus === 'Approved' || l.ceoStatus === 'APPROVED';
-    const wfhReq = empLeaveRequests.find(l => isReqApproved(l) && (isWfhType(l.type) || isWfhType(l.leaveCategory)) && dateFormatted >= (l.startDate || (l as any).fromDate) && dateFormatted <= (l.endDate || (l as any).toDate || l.startDate));
-    const hasLeave = empLeaveRequests.some(l => isReqApproved(l) && !isWfhType(l.type) && !isWfhType(l.leaveCategory) && dateFormatted >= (l.startDate || (l as any).fromDate) && dateFormatted <= (l.endDate || (l as any).toDate || l.startDate));
-    const isApprovedWfh = !hasLeave && (!!wfhReq || (employee.approvedWfhDates || []).includes(dateFormatted) || ((settings as any)?.companyWideWfhDates || []).includes(dateFormatted) || (rec && (rec.isWfh === true || rec.status === 'Work From Home')));
-
-    if (rec) {
-      if (hasLeave || rec.status === 'On Leave') {
-        leaveDays++;
-      } else if ((rec.isWfh || rec.status === 'Work From Home') && isApprovedWfh) {
-        wfhDays++;
-      } else if (rec.status === 'Late' || (rec.checkInAt && isLateCheckIn(rec.checkInAt))) {
-        lateDays++;
-      } else if (rec.status === 'Present' || rec.checkInAt) {
-        presentDays++;
-      } else if (rec.status === 'Holiday' || nonWorking) {
-        holidayDays++;
-      } else if (rec.status === 'Absent' || (dateFormatted < todayStr && !rec.checkInAt)) {
-        absentDays++;
-      }
-    } else {
-      if (hasLeave) {
-        leaveDays++;
-      } else if (isApprovedWfh) {
-        wfhDays++;
-      } else if (nonWorking) {
-        holidayDays++;
-      } else if (dateFormatted < todayStr) {
-        absentDays++;
-      }
-    }
+    const { category } = resolveCalendarDayState(dateFormatted, rec);
+    if (category === 'Leave') leaveDays++;
+    else if (category === 'WFH') wfhDays++;
+    else if (category === 'Late') lateDays++;
+    else if (category === 'Present') presentDays++;
+    else if (category === 'Holiday') holidayDays++;
+    else if (category === 'Absent') absentDays++;
   }
 
   const handlePrevMonth = () => {
@@ -1213,28 +1258,31 @@ export const EmployeeMonthlyAttendanceModal: React.FC<EmployeeMonthlyAttendanceM
     setSelectedDateStr(null);
   };
 
+  const toIstIso = (dateStr: string, hhmm: string): string => {
+    const d = new Date(`${dateStr}T${hhmm}:00+05:30`);
+    return isNaN(d.getTime()) ? new Date(`${dateStr}T${hhmm}:00Z`).toISOString() : d.toISOString();
+  };
+
+  const toIstHHMM = (iso: string | null | undefined, fallback: string): string => {
+    if (!iso) return fallback;
+    const parsed = new Date(formatTimestampToISO(iso) || iso);
+    if (isNaN(parsed.getTime())) return fallback;
+    const ist = new Date(parsed.getTime() + 5.5 * 3600000);
+    return `${String(ist.getUTCHours()).padStart(2, '0')}:${String(ist.getUTCMinutes()).padStart(2, '0')}`;
+  };
+
   // Open Edit Form for a specific day
   const handleOpenEditForDate = (dateStr: string, rec?: AttendanceRecord | null) => {
     triggerHaptic();
     setSelectedDateStr(dateStr);
     setActiveScope('day');
+    setSaveFeedback(null);
     setIsEditingAttendance(true);
 
     if (rec) {
       setEditStatus(rec.status || 'Present');
-      if (rec.checkInAt) {
-        const d = new Date(rec.checkInAt);
-        setEditCheckInTime(`${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`);
-      } else {
-        setEditCheckInTime('09:30');
-      }
-
-      if (rec.checkOutAt) {
-        const d = new Date(rec.checkOutAt);
-        setEditCheckOutTime(`${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`);
-      } else {
-        setEditCheckOutTime('18:30');
-      }
+      setEditCheckInTime(toIstHHMM(rec.checkInAt, '09:30'));
+      setEditCheckOutTime(toIstHHMM(rec.checkOutAt, '18:30'));
       setEditNotes(rec.notes || '');
     } else {
       setEditStatus('Present');
@@ -1244,7 +1292,7 @@ export const EmployeeMonthlyAttendanceModal: React.FC<EmployeeMonthlyAttendanceM
     }
   };
 
-  // 1-Click Quick Status Override for Selected Date (Direct Firestore Sync)
+  // 1-Click Quick Status Override for Selected Date (Neon PostgreSQL Sync)
   const handleQuickMarkStatus = async (dateStr: string, newStatus: AttendanceStatus) => {
     triggerHaptic();
     setIsSavingCorrection(true);
@@ -1269,14 +1317,14 @@ export const EmployeeMonthlyAttendanceModal: React.FC<EmployeeMonthlyAttendanceM
 
       const updates: Partial<AttendanceRecord> = {
         status: newStatus,
-        checkInAt: (isLeave || isAbsent) ? null : (targetRecord.checkInAt || `${dateStr}T09:30:00.000Z`),
-        checkOutAt: (isLeave || isAbsent) ? null : (targetRecord.checkOutAt || `${dateStr}T18:30:00.000Z`),
+        checkInAt: (isLeave || isAbsent) ? null : (targetRecord.checkInAt || toIstIso(dateStr, '09:30')),
+        checkOutAt: (isLeave || isAbsent) ? null : (targetRecord.checkOutAt || toIstIso(dateStr, '18:30')),
         workingMinutes: (isLeave || isAbsent) ? 0 : (targetRecord.workingMinutes || 540),
         isWfh: isWfh,
         notes: `Quick updated to ${newStatus} by ${activeEmployee?.fullName || 'Admin/PM'}`
       };
 
-      // If marking as On Leave or Absent, also ensure employee.approvedWfhDates does not have this date
+      // If marking as On Leave, Absent, or Present, also ensure employee.approvedWfhDates does not have this date
       if ((isLeave || isAbsent || isPresent) && employee.approvedWfhDates && employee.approvedWfhDates.includes(dateStr)) {
         const cleanedDates = employee.approvedWfhDates.filter(d => d !== dateStr);
         updateEmployee(employee.id, { approvedWfhDates: cleanedDates });
@@ -1320,7 +1368,7 @@ export const EmployeeMonthlyAttendanceModal: React.FC<EmployeeMonthlyAttendanceM
     }
   };
 
-  // Commit Attendance Correction to Firestore
+  // Commit Attendance Correction to Neon PostgreSQL
   const handleSaveAttendanceCorrection = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedDateStr) return;
@@ -1329,15 +1377,16 @@ export const EmployeeMonthlyAttendanceModal: React.FC<EmployeeMonthlyAttendanceM
     setSaveFeedback(null);
 
     try {
-      const checkInDateTime = new Date(`${selectedDateStr}T${editCheckInTime}:00`).toISOString();
-      const checkOutDateTime = editStatus === 'Present' || editStatus === 'Late' || editStatus === 'Work From Home'
-        ? new Date(`${selectedDateStr}T${editCheckOutTime}:00`).toISOString()
+      const hasShiftTimings = editStatus === 'Present' || editStatus === 'Late' || editStatus === 'Work From Home' || editStatus === 'Half Day';
+      const checkInDateTime = hasShiftTimings ? toIstIso(selectedDateStr, editCheckInTime) : null;
+      const checkOutDateTime = hasShiftTimings && editCheckOutTime
+        ? toIstIso(selectedDateStr, editCheckOutTime)
         : null;
 
-      const diffMs = checkOutDateTime 
+      const diffMs = (checkInDateTime && checkOutDateTime)
         ? new Date(checkOutDateTime).getTime() - new Date(checkInDateTime).getTime()
-        : (8.5 * 3600000);
-      const workingMinutes = Math.max(0, Math.floor(diffMs / 60000));
+        : (hasShiftTimings ? 8.5 * 3600000 : 0);
+      const workingMinutes = hasShiftTimings ? Math.max(0, Math.floor(diffMs / 60000)) : 0;
 
       const existingRecord = recordsByDate.get(selectedDateStr);
 
@@ -1353,9 +1402,9 @@ export const EmployeeMonthlyAttendanceModal: React.FC<EmployeeMonthlyAttendanceM
 
       const updates: Partial<AttendanceRecord> = {
         status: editStatus,
-        checkInAt: editStatus === 'Absent' || editStatus === 'On Leave' ? null : checkInDateTime,
+        checkInAt: checkInDateTime,
         checkOutAt: checkOutDateTime,
-        workingMinutes: editStatus === 'Absent' || editStatus === 'On Leave' ? 0 : workingMinutes,
+        workingMinutes,
         isWfh: editStatus === 'Work From Home',
         notes: editNotes || `Corrected by ${activeEmployee?.fullName || 'Project Manager'}`
       };
@@ -1746,93 +1795,36 @@ export const EmployeeMonthlyAttendanceModal: React.FC<EmployeeMonthlyAttendanceM
                   const dayNum = i + 1;
                   const dateFormatted = `${selectedYearMonth}-${String(dayNum).padStart(2, '0')}`;
                   const rec = recordsByDate.get(dateFormatted);
-                  const isReqApproved = (l: any) => l.status === 'Approved' || l.status === 'APPROVED' || l.ceoStatus === 'Approved' || l.ceoStatus === 'APPROVED';
-                  const wfhReq = empLeaveRequests.find(l => isReqApproved(l) && (isWfhType(l.type) || isWfhType(l.leaveCategory)) && dateFormatted >= (l.startDate || (l as any).fromDate) && dateFormatted <= (l.endDate || (l as any).toDate || l.startDate));
-                  const isApprovedLeave = empLeaveRequests.some(l => isReqApproved(l) && !isWfhType(l.type) && !isWfhType(l.leaveCategory) && dateFormatted >= (l.startDate || (l as any).fromDate) && dateFormatted <= (l.endDate || (l as any).toDate || l.startDate));
-                  const isApprovedWfh = !isApprovedLeave && (!!wfhReq || (employee.approvedWfhDates || []).includes(dateFormatted) || ((settings as any)?.companyWideWfhDates || []).includes(dateFormatted) || (rec && (rec.isWfh === true || rec.status === 'Work From Home')));
-                  const isNonWorking = isNonWorkingDay(dateFormatted, holidayDates);
-                  const holidayInfo = getHolidayInfo(dateFormatted);
-                  const isFuture = dateFormatted > todayStr;
+                  const { category, label: statusLabel, nonWorking: isNonWorking, isFuture } = resolveCalendarDayState(dateFormatted, rec);
 
-                  const currentJoinDate = joiningDateValue || employee.joiningDate || (employee as any).joining_date;
-                  const effectiveStartDate = currentJoinDate && currentJoinDate > COMPANY_START_DATE ? currentJoinDate : COMPANY_START_DATE;
-                  const hasRecordedWork = rec && (rec.checkInAt || rec.status === 'Present' || rec.status === 'Work From Home' || rec.status === 'Late' || rec.status === 'Half Day');
-                  const isPreInception = dateFormatted < effectiveStartDate && !hasRecordedWork;
-
-                  let statusBg = 'bg-slate-950 border-slate-800 text-slate-400';
-                  let statusLabel = 'Absent';
-                  let statusDot = 'bg-rose-500';
-
-                  if (isPreInception) {
-                    statusBg = 'bg-slate-950/40 border-slate-900/60 text-slate-600';
-                    statusLabel = '—';
-                    statusDot = 'bg-slate-800';
-                  } else if (rec) {
-                    if (isApprovedLeave || rec.status === 'On Leave') {
-                      statusBg = 'bg-purple-500/10 border-purple-500/30 text-purple-300';
-                      statusLabel = 'Leave';
-                      statusDot = 'bg-purple-400';
-                    } else if ((rec.isWfh || rec.status === 'Work From Home') && isApprovedWfh) {
-                      statusBg = 'bg-sky-500/10 border-sky-500/30 text-sky-300';
-                      statusLabel = 'WFH';
-                      statusDot = 'bg-sky-400';
-                    } else if (rec.status === 'Late' || (rec.checkInAt && isLateCheckIn(rec.checkInAt))) {
-                      statusBg = 'bg-amber-500/10 border-amber-500/30 text-amber-300';
-                      statusLabel = 'Late';
-                      statusDot = 'bg-amber-400';
-                    } else if (rec.status === 'Present' || rec.checkInAt) {
-                      statusBg = 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300';
-                      statusLabel = 'Present';
-                      statusDot = 'bg-emerald-400';
-                    } else if (rec.status === 'Holiday' || isNonWorking) {
-                      statusBg = 'bg-slate-800/40 border-slate-800 text-slate-400';
-                      statusLabel = holidayInfo ? holidayInfo.name : 'Holiday';
-                      statusDot = 'bg-slate-500';
-                    } else if (rec.status === 'Half Day') {
-                      statusBg = 'bg-orange-500/10 border-orange-500/30 text-orange-300';
-                      statusLabel = 'Half Day';
-                      statusDot = 'bg-orange-400';
-                    } else if (rec.status === 'Absent') {
-                      statusBg = 'bg-rose-500/10 border-rose-500/30 text-rose-300';
-                      statusLabel = 'Absent';
-                      statusDot = 'bg-rose-400';
-                    }
-                  } else if (isApprovedLeave) {
-                    statusBg = 'bg-purple-500/10 border-purple-500/30 text-purple-300';
-                    statusLabel = 'Leave';
-                    statusDot = 'bg-purple-400';
-                  } else if (isApprovedWfh) {
-                    statusBg = 'bg-sky-500/10 border-sky-500/30 text-sky-300';
-                    statusLabel = 'WFH';
-                    statusDot = 'bg-sky-400';
-                  } else if (isNonWorking) {
-                    statusBg = 'bg-slate-900/60 border-slate-800/80 text-slate-400';
-                    statusLabel = holidayInfo ? holidayInfo.name : 'Weekly Off';
-                    statusDot = 'bg-slate-600';
-                  } else if (isFuture) {
-                    statusBg = 'bg-slate-950/40 border-slate-900 text-slate-600';
-                    statusLabel = 'Upcoming';
-                    statusDot = 'bg-slate-800';
-                  } else if (dateFormatted === todayStr) {
-                    statusBg = 'bg-amber-500/10 border-amber-500/30 text-amber-300';
-                    statusLabel = 'Not Checked In';
-                    statusDot = 'bg-amber-400 animate-pulse';
-                  } else {
-                    statusBg = 'bg-rose-500/10 border-rose-500/30 text-rose-300';
-                    statusLabel = 'Absent';
-                    statusDot = 'bg-rose-400';
-                  }
+                  const styleMap: Record<typeof category, { bg: string; dot: string }> = {
+                    PreInception: { bg: 'bg-slate-950/40 border-slate-900/60 text-slate-600', dot: 'bg-slate-800' },
+                    Leave: { bg: 'bg-purple-500/10 border-purple-500/30 text-purple-300', dot: 'bg-purple-400' },
+                    WFH: { bg: 'bg-sky-500/10 border-sky-500/30 text-sky-300', dot: 'bg-sky-400' },
+                    Late: { bg: 'bg-amber-500/10 border-amber-500/30 text-amber-300', dot: 'bg-amber-400' },
+                    Present: { bg: 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300', dot: 'bg-emerald-400' },
+                    Holiday: {
+                      bg: rec ? 'bg-slate-800/40 border-slate-800 text-slate-400' : 'bg-slate-900/60 border-slate-800/80 text-slate-400',
+                      dot: rec ? 'bg-slate-500' : 'bg-slate-600'
+                    },
+                    'Half Day': { bg: 'bg-orange-500/10 border-orange-500/30 text-orange-300', dot: 'bg-orange-400' },
+                    Absent: { bg: 'bg-rose-500/10 border-rose-500/30 text-rose-300', dot: 'bg-rose-400' },
+                    Upcoming: { bg: 'bg-slate-950/40 border-slate-900 text-slate-600', dot: 'bg-slate-800' },
+                    'Not Checked In': { bg: 'bg-amber-500/10 border-amber-500/30 text-amber-300', dot: 'bg-amber-400 animate-pulse' }
+                  };
+                  const statusBg = styleMap[category].bg;
+                  const statusDot = styleMap[category].dot;
 
                   const isSelected = selectedDateStr === dateFormatted;
 
                   // KPI highlight: does this day match the active filter?
                   const isKpiHighlighted = kpiHighlightFilter !== null && (() => {
-                    if (kpiHighlightFilter === 'Present') return statusLabel === 'Present';
-                    if (kpiHighlightFilter === 'Late') return statusLabel === 'Late';
-                    if (kpiHighlightFilter === 'WFH') return statusLabel === 'WFH';
-                    if (kpiHighlightFilter === 'Leave') return statusLabel === 'Leave';
-                    if (kpiHighlightFilter === 'Holiday') return statusLabel === 'Holiday' || statusLabel === 'Weekly Off' || isNonWorking;
-                    if (kpiHighlightFilter === 'Absent') return statusLabel === 'Absent';
+                    if (kpiHighlightFilter === 'Present') return category === 'Present';
+                    if (kpiHighlightFilter === 'Late') return category === 'Late';
+                    if (kpiHighlightFilter === 'WFH') return category === 'WFH';
+                    if (kpiHighlightFilter === 'Leave') return category === 'Leave';
+                    if (kpiHighlightFilter === 'Holiday') return category === 'Holiday' || isNonWorking;
+                    if (kpiHighlightFilter === 'Absent') return category === 'Absent';
                     return false;
                   })();
 
@@ -1882,8 +1874,16 @@ export const EmployeeMonthlyAttendanceModal: React.FC<EmployeeMonthlyAttendanceM
 
               {/* Quick Feedback Toast */}
               {quickFeedback && (
-                <div className="p-3 bg-emerald-500/20 border border-emerald-500/40 rounded-2xl text-emerald-300 text-xs font-bold flex items-center gap-2 animate-in fade-in">
-                  <Check className="w-4 h-4 text-emerald-400 shrink-0" />
+                <div className={`p-3 rounded-2xl text-xs font-bold flex items-center gap-2 animate-in fade-in ${
+                  quickFeedback.startsWith('Error:') || quickFeedback.startsWith('Failed:')
+                    ? 'bg-rose-500/20 border border-rose-500/40 text-rose-300'
+                    : 'bg-emerald-500/20 border border-emerald-500/40 text-emerald-300'
+                }`}>
+                  {quickFeedback.startsWith('Error:') || quickFeedback.startsWith('Failed:') ? (
+                    <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+                  ) : (
+                    <Check className="w-4 h-4 text-emerald-400 shrink-0" />
+                  )}
                   <span>{quickFeedback}</span>
                 </div>
               )}
